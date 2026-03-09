@@ -1,0 +1,1203 @@
+--!optimization 2
+loadstring(game:HttpGet("https://raw.githubusercontent.com/Sploiter13/severefuncs/refs/heads/main/merge.lua"))()
+
+local Players = game:GetService("Players")
+local LocalPlayer = Players.LocalPlayer
+
+local ABSOLUTE_POS_OFFSET = 0x194
+local ABSOLUTE_SIZE_OFFSET_X = 0x118
+local ABSOLUTE_SIZE_OFFSET_Y = 0x11C
+local TEXT_OFFSET = 0xAE0
+
+local SETTINGS = {
+    AUTO_BUY = false,
+    AUTO_REBIRTH = false,
+    AUTO_COLLECT = false,
+    AUTO_OIL = false,
+    MONITOR_SHIELD = false,
+    FALL_HEIGHT = 8.0,
+    BUY_DELAY = 0.5,
+    COLLECT_INTERVAL = 1.0,
+    OIL_CHECK_INTERVAL = 1.0,
+    OIL_HOLD_DURATION = 3.0,
+    OIL_FALL_HEIGHT = 5.0,
+    AFTER_REBIRTH = 5.0,
+    MOUSE_SMOOTH_STEPS = 15,
+    MOUSE_SMOOTH_DELAY = 0.005,
+    MOUSE_VARIATION = 3,
+    CAMERA_OFFSET_FORWARD = 5,
+    WAIT_BEFORE_E = 1/240,
+    HOLD_E_DURATION = 1.5,
+    WAIT_AFTER_E = 0.1,
+    COLLECTOR_SIZE = Vector3.new(2.21, 0.29, 4.01),
+    SIZE_TOLERANCE = 0.1,
+    PRIORITY_KEYWORDS = {"oil", "Oil", "OIL", "Bunker Start", "Bunker Oil Drill Room", "Bunker Frame", "Oil Drill"},
+    BLOCKED_TYPES = {"Gamepass", "Premium", "Operation", "Upgrade", "Building"}
+}
+
+local STATE = {
+    myTycoon = nil,
+    currentMouseX = 0,
+    currentMouseY = 0,
+    isCollecting = false,
+    isBuying = false,
+    isRebirthing = false,
+    shouldRestart = false,
+    allPriorityBought = false,
+    needsCollection = false,
+    oilActivated = false,
+    isMonitoring = false,
+    lastHealthPercentage = 100,
+    notifiedAt = {[75] = false, [50] = false, [25] = false, [0] = false},
+    notifiedUnderAttack = false,
+    savedPlayerPosition = nil,
+    savedCameraCFrame = nil,
+    lockCamera = false,
+    targetCameraCFrame = nil,
+    selectedLoadout = 1,
+    selectedLocation = "Base",
+    cachedBaseCFrame = nil,
+    cachedPromptCFrame = nil,
+    cachedUnpurchased = nil
+}
+
+local LOCATIONS = {}
+
+local _cachedTycoon = nil
+local _lastTycoonCheck = 0
+
+local function notify(msg, typ) send_notification(tostring(msg), typ or "info") end
+
+local function GetAbsolutePosition(obj)
+    local x = memory.readf32(obj, ABSOLUTE_POS_OFFSET)
+    local y = memory.readf32(obj, ABSOLUTE_POS_OFFSET + 4)
+    return {X = x, Y = y}
+end
+
+local function GetAbsoluteSize(obj)
+    local x = memory.readf32(obj, ABSOLUTE_SIZE_OFFSET_X)
+    local y = memory.readf32(obj, ABSOLUTE_SIZE_OFFSET_Y)
+    return {X = x, Y = y}
+end
+
+local function ParseMoney(str)
+    if not str then return 0 end
+    local cleaned = str:gsub("%$", ""):gsub(",", "")
+    local multiplier = 1
+    local lower = cleaned:lower()
+    if lower:match("k") then multiplier, cleaned = 1000, cleaned:gsub("[kK]", "")
+    elseif lower:match("m") then multiplier, cleaned = 1000000, cleaned:gsub("[mM]", "")
+    elseif lower:match("b") then multiplier, cleaned = 1000000000, cleaned:gsub("[bB]", "") end
+    return (tonumber(cleaned) or 0) * multiplier
+end
+
+local function CompareVector3(v1, v2, tol)
+    return math.abs(v1.X - v2.X) <= tol and math.abs(v1.Y - v2.Y) <= tol and math.abs(v1.Z - v2.Z) <= tol
+end
+
+local function SmoothMoveMouse(targetX, targetY)
+    STATE.lockCamera = false
+    STATE.targetCameraCFrame = nil
+    local startX, startY = STATE.currentMouseX, STATE.currentMouseY
+    local deltaX, deltaY = targetX - startX, targetY - startY
+    for step = 1, SETTINGS.MOUSE_SMOOTH_STEPS do
+        local progress = step / SETTINGS.MOUSE_SMOOTH_STEPS
+        local easedProgress = 1 - math.pow(1 - progress, 2)
+        local interpX = startX + (deltaX * easedProgress)
+        local interpY = startY + (deltaY * easedProgress)
+        local microX = math.random(-1, 1) * 0.5
+        local microY = math.random(-1, 1) * 0.5
+        local finalX = math.floor(interpX + microX)
+        local finalY = math.floor(interpY + microY)
+        mousemoveabs(finalX, finalY)
+        STATE.currentMouseX, STATE.currentMouseY = finalX, finalY
+        task.wait(SETTINGS.MOUSE_SMOOTH_DELAY + math.random() * 0.002)
+    end
+    mousemoveabs(targetX, targetY)
+    STATE.currentMouseX, STATE.currentMouseY = targetX, targetY
+end
+
+local function ClickButton(button)
+    local pos = GetAbsolutePosition(button)
+    local randomX = math.random(-SETTINGS.MOUSE_VARIATION, SETTINGS.MOUSE_VARIATION)
+    local randomY = math.random(-SETTINGS.MOUSE_VARIATION, SETTINGS.MOUSE_VARIATION)
+    local finalX = math.floor(pos.X + randomX)
+    local finalY = math.floor(pos.Y + randomY)
+    SmoothMoveMouse(finalX, finalY)
+    task.wait(0.3 + math.random() * 0.2)
+    mouse1click()
+    task.wait(0.05 + math.random() * 0.03)
+end
+
+local function FindMyTycoon(force)
+    local now = tick()
+    if not force and _cachedTycoon and _cachedTycoon.Parent and (now - _lastTycoonCheck) < 5 then
+        return _cachedTycoon
+    end
+
+    local success, found = pcall(function()
+        for _, tycoon in ipairs(workspace.Tycoon.Tycoons:GetChildren()) do
+            if tycoon:IsA("Model") then
+                local ok, owner = pcall(function() return tycoon:GetAttribute("Owner") end)
+                if ok and owner == LocalPlayer.Name then
+                    return tycoon
+                end
+                local ownerValue = tycoon:FindFirstChild("Owner")
+                if ownerValue and ownerValue:IsA("StringValue") and ownerValue.Value == LocalPlayer.Name then
+                    return tycoon
+                end
+            end
+        end
+        return nil
+    end)
+
+    if success and found then
+        _cachedTycoon = found
+        _lastTycoonCheck = now
+        if STATE.myTycoon ~= found then
+            STATE.cachedBaseCFrame = nil
+            STATE.cachedPromptCFrame = nil
+            STATE.cachedUnpurchased = nil
+        end
+        return found
+    end
+
+    _cachedTycoon = nil
+    return nil
+end
+
+local function GetUnpurchasedFolder(tycoon)
+    if not tycoon or not tycoon.Parent then return nil end
+    if STATE.cachedUnpurchased and STATE.cachedUnpurchased.Parent == tycoon then
+        return STATE.cachedUnpurchased
+    end
+    local success, folder = pcall(function()
+        return tycoon:FindFirstChild("UnpurchasedButtons")
+    end)
+    if success and folder then
+        STATE.cachedUnpurchased = folder
+        return folder
+    end
+    STATE.cachedUnpurchased = nil
+    return nil
+end
+
+local function ReadTextLabel(label)
+    if not label then return nil end
+    local success, text = pcall(function() return memory.readstring(label, TEXT_OFFSET) end)
+    return success and text ~= "" and text or nil
+end
+
+local function GetPlayerMoney()
+    local success, text = pcall(function()
+        local moneyLabel = LocalPlayer.PlayerGui.UI.Container.HUD.Menu.HUD.Left.CashCurrencyDisplay.Text
+        if not moneyLabel then return nil end
+        return memory.readstring(moneyLabel, TEXT_OFFSET)
+    end)
+    return success and text and text ~= "" and text or nil
+end
+
+local function GetCollectorMoney(tycoon)
+    if not tycoon or not tycoon.Parent then return nil end
+    local success, text = pcall(function()
+        local collector = tycoon:FindFirstChild("Essentials")
+        if not collector then return nil end
+        local collectorParts = collector:FindFirstChild("CollectorParts")
+        if not collectorParts then return nil end
+        local display = collectorParts:FindFirstChild("Display")
+        if not display then return nil end
+        local gui = display:FindFirstChild("GUI")
+        if not gui then return nil end
+        local amount = gui:FindFirstChild("Amount")
+        if not amount or not amount:IsA("TextLabel") then return nil end
+        return memory.readstring(amount, TEXT_OFFSET)
+    end)
+    return success and text and text ~= "" and text or nil
+end
+
+local function GetCollectorPart(tycoon)
+    if not tycoon or not tycoon.Parent then return nil end
+    local success, part = pcall(function()
+        local essentials = tycoon:FindFirstChild("Essentials")
+        if not essentials then return nil end
+        local cashCollectors = essentials:FindFirstChild("CashCollectors")
+        if not cashCollectors then return nil end
+        for _, descendant in cashCollectors:GetDescendants() do
+            if descendant:IsA("BasePart") then
+                if CompareVector3(descendant.Size, SETTINGS.COLLECTOR_SIZE, SETTINGS.SIZE_TOLERANCE) then
+                    return descendant
+                end
+            end
+        end
+        local collector = cashCollectors:FindFirstChild("Collector")
+        if collector and collector:IsA("BasePart") then return collector end
+        return nil
+    end)
+    return success and part or nil
+end
+
+local function GetTycoonCompletionPercentage()
+    local success, percentage = pcall(function()
+        local barFrame = LocalPlayer.PlayerGui.UI.Container.HUD.Menu.HUD.Left.TycoonCompletion.Bar
+        if not barFrame or not barFrame:IsA("Frame") then return nil end
+        local barProgressFrame = barFrame:FindFirstChild("BarProgress")
+        if not barProgressFrame or not barProgressFrame:IsA("Frame") then return nil end
+        local barSize = GetAbsoluteSize(barFrame)
+        local progressSize = GetAbsoluteSize(barProgressFrame)
+        if barSize.X == 0 then return nil end
+        return (progressSize.X / barSize.X) * 100
+    end)
+    return success and percentage or nil
+end
+
+local function GetPlayerRebirths()
+    local success, rebirths = pcall(function()
+        local leaderstats = LocalPlayer:FindFirstChild("leaderstats")
+        if not leaderstats then return nil end
+        local rebirthsValue = leaderstats:FindFirstChild("Rebirths")
+        if not rebirthsValue or not rebirthsValue:IsA("NumberValue") then return nil end
+        return rebirthsValue.Value
+    end)
+    return success and rebirths or nil
+end
+
+local function GetRebirthCost()
+    local success, cost = pcall(function()
+        local rebirthLabel = LocalPlayer.PlayerGui.UI.Container.HUD.Menu.HUD.Rebirths.RebirthButton.Rebirth.Main.TextLabel
+        if not rebirthLabel or not rebirthLabel:IsA("TextLabel") then return nil end
+        local text = memory.readstring(rebirthLabel, TEXT_OFFSET)
+        if not text or text == "" then return nil end
+        local costStr = text:match("-%s*(.+)")
+        if not costStr then return 0 end
+        return ParseMoney(costStr)
+    end)
+    return success and cost or nil
+end
+
+local function CanAffordRebirth()
+    local rebirthCost = GetRebirthCost()
+    if not rebirthCost then return false end
+    if rebirthCost == 0 then return true end
+    local playerMoneyStr = GetPlayerMoney()
+    if not playerMoneyStr then return false end
+    local playerMoney = ParseMoney(playerMoneyStr)
+    return playerMoney >= rebirthCost
+end
+
+local function HasPriorityKeyword(buttonName)
+    local lowerName = buttonName:lower()
+    for _, keyword in SETTINGS.PRIORITY_KEYWORDS do
+        if lowerName:find(keyword:lower()) then return true end
+    end
+    return false
+end
+
+local function IsButtonTypeAllowed(buttonType)
+    for _, blocked in SETTINGS.BLOCKED_TYPES do
+        if buttonType == blocked then return false end
+    end
+    return true
+end
+
+local function GetButtonInfo(buttonModel)
+    local success, buttonType = pcall(function() return buttonModel:GetAttribute("ButtonType") end)
+    local priceSuccess, price = pcall(function() return buttonModel:GetAttribute("Price") end)
+    if not success or not buttonType or not priceSuccess or not price then return nil end
+    local rebirthReq = nil
+    if buttonType == "Rebirth" then
+        local reqSuccess, req = pcall(function() return buttonModel:GetAttribute("RebirthRequirement") end)
+        if reqSuccess and req then rebirthReq = tonumber(req) end
+    end
+    local isPriority = HasPriorityKeyword(buttonModel.Name)
+    return {
+        model = buttonModel,
+        buttonType = buttonType,
+        price = tonumber(price) or 0,
+        name = buttonModel.Name,
+        isPriority = isPriority,
+        rebirthRequirement = rebirthReq
+    }
+end
+
+local function GetButtonNeonPart(button)
+    for _, descendant in button:GetDescendants() do
+        if descendant:IsA("MeshPart") and descendant.Name:lower() == "neon" then
+            return descendant
+        end
+    end
+    for _, descendant in button:GetDescendants() do
+        if descendant:IsA("BasePart") and descendant.Name:lower() == "neon" then
+            return descendant
+        end
+    end
+    return nil
+end
+
+local function GetButtonHead(button)
+    local neonPart = GetButtonNeonPart(button)
+    if neonPart then return neonPart end
+    local head = button:FindFirstChild("Head", true)
+    if head and head:IsA("BasePart") then return head end
+    local buttonPart = button:FindFirstChild("Button", true)
+    if buttonPart and buttonPart:IsA("BasePart") then return buttonPart end
+    for _, descendant in button:GetDescendants() do
+        if descendant:IsA("ClickDetector") and descendant.Parent and descendant.Parent:IsA("BasePart") then
+            return descendant.Parent
+        end
+    end
+    local smallestPart = nil
+    local smallestVolume = math.huge
+    for _, descendant in button:GetDescendants() do
+        if descendant:IsA("BasePart") and descendant.CanCollide == false then
+            local size = descendant.Size
+            local volume = size.X * size.Y * size.Z
+            if volume < smallestVolume and volume < 100 then
+                smallestVolume = volume
+                smallestPart = descendant
+            end
+        end
+    end
+    if smallestPart then return smallestPart end
+    if button.PrimaryPart then return button.PrimaryPart end
+    for _, child in button:GetChildren() do
+        if child:IsA("BasePart") then return child end
+    end
+    return nil
+end
+
+local function CanAffordButton(buttonInfo, playerMoney)
+    if buttonInfo.buttonType == "Cash" then
+        return buttonInfo.price <= playerMoney
+    end
+    if buttonInfo.buttonType == "Rebirth" then
+        local playerRebirths = GetPlayerRebirths()
+        if not playerRebirths then return false end
+        local required = buttonInfo.rebirthRequirement or 0
+        return playerRebirths >= required
+    end
+    return false
+end
+
+local function GetAllPriorityButtons(tycoon)
+    if not tycoon or not tycoon.Parent then return {} end
+    local success, priorityButtons = pcall(function()
+        local buttonsFolder = GetUnpurchasedFolder(tycoon)
+        if not buttonsFolder then return {} end
+        local result = {}
+        for _, buttonModel in buttonsFolder:GetChildren() do
+            if buttonModel:IsA("Model") then
+                local info = GetButtonInfo(buttonModel)
+                if info and IsButtonTypeAllowed(info.buttonType) and info.isPriority then
+                    if info.buttonType == "Cash" and info.price > 0 then
+                        table.insert(result, info)
+                    elseif info.buttonType == "Rebirth" then
+                        table.insert(result, info)
+                    end
+                end
+            end
+        end
+        return result
+    end)
+    return success and priorityButtons or {}
+end
+
+local function GetAffordableButtons(tycoon, playerMoney, priorityOnly)
+    if not tycoon or not tycoon.Parent then return {} end
+    local success, affordable = pcall(function()
+        local buttonsFolder = GetUnpurchasedFolder(tycoon)
+        if not buttonsFolder then return {} end
+        local result = {}
+        for _, buttonModel in buttonsFolder:GetChildren() do
+            if buttonModel:IsA("Model") then
+                local info = GetButtonInfo(buttonModel)
+                if info and IsButtonTypeAllowed(info.buttonType) then
+                    local matchesPriority = priorityOnly and info.isPriority or (not priorityOnly and not info.isPriority)
+                    if matchesPriority and CanAffordButton(info, playerMoney) then
+                        table.insert(result, info)
+                    end
+                end
+            end
+        end
+        table.sort(result, function(a, b)
+            if a.buttonType == "Cash" and b.buttonType == "Cash" then
+                return a.price < b.price
+            elseif a.buttonType == "Rebirth" and b.buttonType == "Rebirth" then
+                local aReq = a.rebirthRequirement or 0
+                local bReq = b.rebirthRequirement or 0
+                return aReq < bReq
+            else
+                return a.buttonType == "Cash"
+            end
+        end)
+        return result
+    end)
+    return success and affordable or {}
+end
+
+local function GetNextUnaffordableButton(tycoon, playerMoney)
+    if not tycoon or not tycoon.Parent then return nil end
+    local success, nextButton = pcall(function()
+        local buttonsFolder = GetUnpurchasedFolder(tycoon)
+        if not buttonsFolder then return nil end
+        local unaffordableButtons = {}
+        if not STATE.allPriorityBought then
+            local allPriority = GetAllPriorityButtons(tycoon)
+            if #allPriority > 0 then
+                for _, buttonModel in buttonsFolder:GetChildren() do
+                    if buttonModel:IsA("Model") then
+                        local info = GetButtonInfo(buttonModel)
+                        if info and info.isPriority and IsButtonTypeAllowed(info.buttonType) and info.buttonType == "Cash" then
+                            if info.price > playerMoney then
+                                table.insert(unaffordableButtons, info)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if #unaffordableButtons == 0 then
+            for _, buttonModel in buttonsFolder:GetChildren() do
+                if buttonModel:IsA("Model") then
+                    local info = GetButtonInfo(buttonModel)
+                    if info and not info.isPriority and IsButtonTypeAllowed(info.buttonType) and info.buttonType == "Cash" then
+                        if info.price > playerMoney then
+                            table.insert(unaffordableButtons, info)
+                        end
+                    end
+                end
+            end
+        end
+        if #unaffordableButtons == 0 then return nil end
+        table.sort(unaffordableButtons, function(a, b) return a.price < b.price end)
+        return unaffordableButtons[1]
+    end)
+    return success and nextButton or nil
+end
+
+local function CollectMoney()
+    if STATE.isCollecting or not STATE.myTycoon or not STATE.myTycoon.Parent then return false end
+    STATE.isCollecting = true
+    STATE.needsCollection = false
+    local success = pcall(function()
+        local character = LocalPlayer.Character
+        if not character then return end
+        local hrp = character:FindFirstChild("HumanoidRootPart")
+        if not hrp or not hrp:IsA("BasePart") then return end
+        local collectorPart = GetCollectorPart(STATE.myTycoon)
+        if not collectorPart then return end
+        local teleportPos = collectorPart.CFrame.Position + Vector3.new(0, SETTINGS.FALL_HEIGHT, 0)
+        hrp.CFrame = CFrame.new(teleportPos)
+        task.wait(0.5)
+    end)
+    STATE.isCollecting = false
+    if success then notify("Money collected") end
+    return success
+end
+
+local function BuyButton(buttonInfo)
+    if STATE.isBuying or not STATE.myTycoon or not STATE.myTycoon.Parent then return false end
+    STATE.isBuying = true
+    local purchaseSuccess = false
+    local success = pcall(function()
+        local character = LocalPlayer.Character
+        if not character then return end
+        local hrp = character:FindFirstChild("HumanoidRootPart")
+        if not hrp or not hrp:IsA("BasePart") then return end
+        local buttonHead = GetButtonHead(buttonInfo.model)
+        if not buttonHead then return end
+        local teleportPos = buttonHead.CFrame.Position + Vector3.new(0, SETTINGS.FALL_HEIGHT, 0)
+        hrp.CFrame = CFrame.new(teleportPos)
+        task.wait(SETTINGS.BUY_DELAY)
+        if not buttonInfo.model.Parent then purchaseSuccess = true end
+    end)
+    STATE.isBuying = false
+    if purchaseSuccess then notify("Bought: " .. buttonInfo.name) end
+    return purchaseSuccess
+end
+
+local function FindOilGenerator(tycoon, oilNumber)
+    if not tycoon or not tycoon.Parent then return nil end
+    local success, cb1Part = pcall(function()
+        local purchasedObjects = tycoon:FindFirstChild("PurchasedObjects")
+        if not purchasedObjects then return nil end
+        local oilName = "Oil " .. tostring(oilNumber)
+        local oilGenerator = purchasedObjects:FindFirstChild(oilName)
+        if not oilGenerator then return nil end
+        local cb1 = oilGenerator:FindFirstChild("CB1")
+        if not cb1 or not cb1:IsA("BasePart") then return nil end
+        return cb1
+    end)
+    return success and cb1Part or nil
+end
+
+local function ActivateOilGenerator(oilNumber)
+    if not STATE.myTycoon or not STATE.myTycoon.Parent then return false end
+    local success = pcall(function()
+        local cb1Part = FindOilGenerator(STATE.myTycoon, oilNumber)
+        if not cb1Part then return end
+        local character = LocalPlayer.Character
+        if not character then return end
+        local hrp = character:FindFirstChild("HumanoidRootPart")
+        if not hrp or not hrp:IsA("BasePart") then return end
+        local targetPos = cb1Part.CFrame.Position + Vector3.new(0, SETTINGS.OIL_FALL_HEIGHT, 0)
+        hrp.CFrame = CFrame.new(targetPos)
+        task.wait(0.5)
+        keypress(0x45)
+        task.wait(SETTINGS.OIL_HOLD_DURATION)
+        keyrelease(0x45)
+        STATE.oilActivated = true
+        notify("Oil " .. oilNumber .. " activated")
+    end)
+    return success
+end
+
+local function PerformRebirth()
+    if STATE.isRebirthing then return false end
+    if not CanAffordRebirth() then return false end
+    if STATE.isBuying then
+        while STATE.isBuying do task.wait(0.5) end
+    end
+    STATE.isRebirthing = true
+    local success = pcall(function()
+        local rebirthButton = LocalPlayer.PlayerGui.UI.Container.HUD.Menu.HUD.Rebirths.RebirthButton.Rebirth
+        if not rebirthButton or not rebirthButton:IsA("ImageButton") then
+            error("Rebirth button not found")
+        end
+        ClickButton(rebirthButton)
+        task.wait(1.0)
+        local confirmButton = LocalPlayer.PlayerGui.UI.Container.HUD.Menu.HUD.Rebirths.RebirthMenu.Background.Body.Options.ConfirmButton
+        if not confirmButton or not confirmButton:IsA("ImageButton") then
+            error("Confirm button not found")
+        end
+        ClickButton(confirmButton)
+    end)
+    if success then
+        notify("Rebirth completed")
+        task.wait(SETTINGS.AFTER_REBIRTH)
+        STATE.shouldRestart = true
+        STATE.allPriorityBought = false
+        STATE.oilActivated = false
+    end
+    STATE.isRebirthing = false
+    return success
+end
+
+local function GetHRP()
+    local character = LocalPlayer.Character
+    if character then
+        local hrp = character:FindFirstChild("HumanoidRootPart")
+        if hrp and hrp:IsA("BasePart") then return hrp end
+    end
+    return nil
+end
+
+local function TeleportTo(targetCFrame)
+    local hrp = GetHRP()
+    if not hrp then return false end
+    hrp.Velocity = Vector3.new(0, 0, 0)
+    hrp.CFrame = CFrame.new(targetCFrame.Position) * CFrame.Angles(0, 0, 0)
+    hrp.Velocity = Vector3.new(0, 0, 0)
+    return true
+end
+
+local function SavePosition()
+    local hrp = GetHRP()
+    if hrp then
+        STATE.savedPlayerPosition = hrp.CFrame
+        return true
+    end
+    return false
+end
+
+local function RestorePosition()
+    if STATE.savedPlayerPosition then
+        return TeleportTo(STATE.savedPlayerPosition)
+    end
+    return false
+end
+
+local function SaveCamera()
+    STATE.savedCameraCFrame = workspace.CurrentCamera.CFrame
+    return true
+end
+
+local function SetCamera(targetCFrame, lock)
+    if lock then
+        STATE.targetCameraCFrame = targetCFrame
+        STATE.lockCamera = true
+        task.spawn(function()
+            while STATE.lockCamera do
+                pcall(function()
+                    if STATE.targetCameraCFrame then
+                        workspace.CurrentCamera.CFrame = STATE.targetCameraCFrame
+                    end
+                end)
+                task.wait()
+            end
+        end)
+    else
+        workspace.CurrentCamera.CFrame = targetCFrame
+    end
+    return true
+end
+
+local function RestoreCamera()
+    STATE.lockCamera = false
+    STATE.targetCameraCFrame = nil
+    if STATE.savedCameraCFrame then
+        workspace.CurrentCamera.CFrame = STATE.savedCameraCFrame
+        return true
+    end
+    return false
+end
+
+local function GetBaseCFrame()
+    if STATE.cachedBaseCFrame then return STATE.cachedBaseCFrame end
+    local myTycoon = nil
+    for _, tycoon in workspace.Tycoon.Tycoons:GetChildren() do
+        if tycoon:IsA("Model") then
+            local owner = tycoon:GetAttribute("Owner")
+            if owner == LocalPlayer.Name then
+                myTycoon = tycoon
+                break
+            end
+            local ownerValue = tycoon:FindFirstChild("Owner")
+            if ownerValue and ownerValue:IsA("StringValue") and ownerValue.Value == LocalPlayer.Name then
+                myTycoon = tycoon
+                break
+            end
+        end
+    end
+    if not myTycoon then return nil end
+    local spawnVisualizer = myTycoon.Essentials:FindFirstChild("Spawn Visualizer")
+    if spawnVisualizer and spawnVisualizer:IsA("BasePart") then
+        STATE.cachedBaseCFrame = spawnVisualizer.CFrame
+        return STATE.cachedBaseCFrame
+    end
+    return nil
+end
+
+local function GetTeamFlagCFrame(teamName)
+    local success, result = pcall(function()
+        local tycoon = workspace.Tycoon.Tycoons:FindFirstChild(teamName)
+        if not tycoon then return nil end
+        local essentials = tycoon:FindFirstChild("Essentials")
+        if not essentials then return nil end
+        local flag = essentials:FindFirstChild("Flag")
+        if not flag then return nil end
+        local highPoly = flag:FindFirstChild("HighPoly")
+        if highPoly and highPoly:IsA("MeshPart") then
+            local flagPos = highPoly.Position
+            local offsetPos = flagPos + Vector3.new(0, 3, 0)
+            return CFrame.new(offsetPos) * CFrame.Angles(0, 0, 0)
+        end
+        return nil
+    end)
+    return success and result or nil
+end
+
+local function InitializeLocations()
+    LOCATIONS["Base"] = GetBaseCFrame()
+    LOCATIONS["Capture Point"] = CFrame.new(-440, 222, -1064)
+    for _, tycoon in workspace.Tycoon.Tycoons:GetChildren() do
+        if tycoon:IsA("Model") then
+            LOCATIONS[tycoon.Name] = GetTeamFlagCFrame(tycoon.Name)
+        end
+    end
+end
+
+local function FindLoadoutPrompt(tycoon)
+    if STATE.cachedPromptCFrame then return STATE.cachedPromptCFrame end
+    local success, promptPart = pcall(function()
+        return tycoon.PurchasedObjects.Loadout.Prompt
+    end)
+    if success and promptPart and promptPart:IsA("BasePart") then
+        STATE.cachedPromptCFrame = promptPart.CFrame
+        return STATE.cachedPromptCFrame
+    end
+    return nil
+end
+
+local function ClickAtPosition(x, y)
+    local finalX = math.floor(x + math.random(-SETTINGS.MOUSE_VARIATION, SETTINGS.MOUSE_VARIATION))
+    local finalY = math.floor(y + math.random(-SETTINGS.MOUSE_VARIATION, SETTINGS.MOUSE_VARIATION))
+    SmoothMoveMouse(finalX, finalY)
+    task.wait(0.1)
+    mouse1click()
+    task.wait(0.05 + math.random() * 0.03)
+end
+
+local function ClickLoadoutSlot(slotNumber)
+    if slotNumber < 1 or slotNumber > 4 then return false end
+    local success = pcall(function()
+        local loadoutsUI = LocalPlayer.PlayerGui.UI.Container.Screen.Loadouts
+        if not loadoutsUI then error("Loadouts UI not found") end
+        local topBar = loadoutsUI:FindFirstChild("TopBar")
+        if not topBar then error("TopBar not found") end
+        local options = topBar:FindFirstChild("Options")
+        if not options then error("Options not found") end
+        local slotButton = options:FindFirstChild(tostring(slotNumber))
+        if not slotButton then error("Slot not found") end
+        local pos = GetAbsolutePosition(slotButton)
+        if not pos then error("Could not get position") end
+        ClickAtPosition(pos.X, pos.Y)
+    end)
+    return success
+end
+
+local function ClickEquipButton()
+    local success = pcall(function()
+        local loadoutsUI = LocalPlayer.PlayerGui.UI.Container.Screen.Loadouts
+        if not loadoutsUI then error("Loadouts UI not found") end
+        local body = loadoutsUI:FindFirstChild("Body")
+        if not body then error("Body not found") end
+        local rightSide = body:FindFirstChild("RightSide")
+        if not rightSide then error("RightSide not found") end
+        local options = rightSide:FindFirstChild("Options")
+        if not options then error("Options not found") end
+        local equipButton = options:FindFirstChild("EquipButton")
+        if not equipButton then error("EquipButton not found") end
+        local pos = GetAbsolutePosition(equipButton)
+        if not pos then error("Could not get position") end
+        ClickAtPosition(pos.X, pos.Y)
+    end)
+    return success
+end
+
+local function EquipLoadout(slotNumber)
+    local myTycoon = FindMyTycoon()
+    if not myTycoon then
+        notify("Tycoon not found")
+        return false
+    end
+    if not SavePosition() or not SaveCamera() then
+        notify("Failed to save state")
+        return false
+    end
+    local promptCFrame = FindLoadoutPrompt(myTycoon)
+    if not promptCFrame then
+        notify("Loadout prompt not found")
+        RestoreCamera()
+        return false
+    end
+    local targetPos = promptCFrame.Position + Vector3.new(0, SETTINGS.FALL_HEIGHT, 0)
+    if not TeleportTo(CFrame.new(targetPos)) then
+        notify("Failed to teleport")
+        RestoreCamera()
+        return false
+    end
+    local promptPos = promptCFrame.Position
+    local cameraPos = promptPos + Vector3.new(SETTINGS.CAMERA_OFFSET_FORWARD, 0, 0)
+    local cameraCFrame = CFrame.lookAt(cameraPos, promptPos)
+    SetCamera(cameraCFrame, true)
+    task.wait(SETTINGS.WAIT_BEFORE_E)
+    keypress(0x45)
+    task.wait(SETTINGS.HOLD_E_DURATION)
+    keyrelease(0x45)
+    task.wait(SETTINGS.WAIT_AFTER_E)
+    if not ClickLoadoutSlot(slotNumber) then
+        notify("Failed to click slot")
+        RestoreCamera()
+        RestorePosition()
+        return false
+    end
+    task.wait(0.1)
+    if not ClickEquipButton() then
+        notify("Failed to equip")
+        RestoreCamera()
+        RestorePosition()
+        return false
+    end
+    task.wait(0.5)
+    RestoreCamera()
+    RestorePosition()
+    notify("Loadout " .. slotNumber .. " equipped")
+    return true
+end
+
+local function TeleportToLocation(locationName)
+    local targetCFrame = LOCATIONS[locationName]
+    if not targetCFrame then
+        notify("Location not found")
+        return
+    end
+    TeleportTo(targetCFrame)
+    notify("Teleported to " .. locationName)
+end
+
+local function ParseHealthPercent(text)
+    if not text then return nil end
+    local percent = text:match("(%d+%.?%d*)%%")
+    if percent then return tonumber(percent) end
+    local current, max = text:match("(%d+)%s*/%s*(%d+)")
+    return current and max and (tonumber(current) / tonumber(max) * 100) or nil
+end
+
+local function GetShieldLabels(tycoon)
+    local success, health, status = pcall(function()
+        local gui = tycoon.PurchasedObjects["Base Shield"].Generator.Screen.SurfaceGui
+        return gui:FindFirstChild("Health"), gui:FindFirstChild("Status")
+    end)
+    return success and health or nil, success and status or nil
+end
+
+local function CheckShieldStatus(tycoon, healthLbl, statusLbl, shieldHealthObj, shieldStatusObj)
+    local healthLabel = shieldHealthObj
+    local statusLabel = shieldStatusObj
+    if not healthLabel or not statusLabel then
+        healthLabel, statusLabel = GetShieldLabels(tycoon)
+    end
+    if not healthLabel then
+        healthLbl:SetValue("Shield not found")
+        statusLbl:SetValue("--")
+        return
+    end
+    local healthText = ReadTextLabel(healthLabel)
+    local statusText = ReadTextLabel(statusLabel)
+    healthLbl:SetValue(healthText or "--")
+    statusLbl:SetValue(statusText or "Active")
+    if statusText then
+        local lower = statusText:lower()
+        if lower:find("cooldown") then
+            if not STATE.notifiedAt[0] then
+                notify("Shield broken - Cooldown", "error")
+                STATE.notifiedAt[0] = true
+            end
+            return
+        end
+        if lower:find("roto") or lower:find("broken") or lower:find("destroyed") then
+            if not STATE.notifiedAt[0] then
+                notify("Shield is broken", "error")
+                STATE.notifiedAt[0] = true
+            end
+            return
+        end
+    end
+
+    local currentHealth = ParseHealthPercent(healthText)
+    if not currentHealth then return end
+    if STATE.lastHealthPercentage >= 99 and currentHealth < 99 and not STATE.notifiedUnderAttack then
+        notify("Shield under attack", "warning")
+        STATE.notifiedUnderAttack = true
+    end
+    if STATE.lastHealthPercentage < 100 and currentHealth >= 100 then
+        notify("Shield restored", "success")
+        STATE.notifiedUnderAttack = false
+    end
+    if currentHealth >= 99 then
+        STATE.notifiedUnderAttack = false
+    end
+    if currentHealth <= 75 and currentHealth > 50 and not STATE.notifiedAt[75] then
+        notify(string.format("Shield: %.0f%%", currentHealth), "warning")
+        STATE.notifiedAt[75] = true
+        STATE.notifiedAt[50] = false
+        STATE.notifiedAt[25] = false
+        STATE.notifiedAt[0] = false
+    elseif currentHealth <= 50 and currentHealth > 25 and not STATE.notifiedAt[50] then
+        notify(string.format("Shield: %.0f%%", currentHealth), "warning")
+        STATE.notifiedAt[50] = true
+        STATE.notifiedAt[25] = false
+        STATE.notifiedAt[0] = false
+    elseif currentHealth <= 25 and currentHealth > 0 and not STATE.notifiedAt[25] then
+        notify(string.format("Shield critical: %.0f%%", currentHealth), "error")
+        STATE.notifiedAt[25] = true
+        STATE.notifiedAt[0] = false
+    elseif currentHealth == 0 and not STATE.notifiedAt[0] then
+        notify("Shield broken", "error")
+        STATE.notifiedAt[0] = true
+    elseif currentHealth >= 95 then
+        STATE.notifiedAt[75] = false
+        STATE.notifiedAt[50] = false
+        STATE.notifiedAt[25] = false
+        STATE.notifiedAt[0] = false
+    end
+    STATE.lastHealthPercentage = currentHealth
+end
+
+InitializeLocations()
+
+local Library = luau.load(game:HttpGet("https://raw.githubusercontent.com/DCHARLESAKAMRGREEN/Severe-Luas/main/Libraries/Pseudosynonym.lua"))()
+local Window = Library:CreateWindow({
+    Title = "War Tycoon",
+    Tag = LocalPlayer.DisplayName,
+    Keybind = "Insert",
+    AutoShow = true
+})
+
+local FarmTab = Window:AddTab({Name = "Farm"})
+local FarmContainer = FarmTab:AddContainer({Name = "Auto Farm", Side = "Left", AutoSize = true})
+
+FarmContainer:AddToggle({Name = "Auto Buy", Value = false, Callback = function(v) SETTINGS.AUTO_BUY = v end})
+FarmContainer:AddToggle({Name = "Auto Collect", Value = false, Callback = function(v) SETTINGS.AUTO_COLLECT = v end})
+FarmContainer:AddToggle({Name = "Auto Rebirth", Value = false, Callback = function(v) SETTINGS.AUTO_REBIRTH = v end})
+FarmContainer:AddToggle({Name = "Auto Oil", Value = false, Callback = function(v) SETTINGS.AUTO_OIL = v end})
+FarmContainer:AddSeparator()
+FarmContainer:AddSlider({Name = "Fall Height", Min = 1, Max = 20, Default = 8, Rounding = 1, Unit = "s", Callback = function(v) SETTINGS.FALL_HEIGHT = v end})
+FarmContainer:AddSlider({Name = "Buy Delay", Min = 0.1, Max = 2, Default = 0.5, Rounding = 0.1, Unit = "s", Callback = function(v) SETTINGS.BUY_DELAY = v end})
+FarmContainer:AddSlider({Name = "Collect Interval", Min = 0.5, Max = 5, Default = 1, Rounding = 0.1, Unit = "s", Callback = function(v) SETTINGS.COLLECT_INTERVAL = v end})
+
+local TweaksContainer = FarmTab:AddContainer({Name = "Tweaks", Side = "Right", AutoSize = true})
+TweaksContainer:AddSlider({Name = "Mouse Steps", Min = 5, Max = 30, Default = 15, Rounding = 1, Callback = function(v) SETTINGS.MOUSE_SMOOTH_STEPS = v end})
+TweaksContainer:AddSlider({Name = "Mouse Delay", Min = 0.001, Max = 0.02, Default = 0.005, Rounding = 0.001, Unit = "s", Callback = function(v) SETTINGS.MOUSE_SMOOTH_DELAY = v end})
+TweaksContainer:AddSlider({Name = "Oil Hold", Min = 1, Max = 5, Default = 3, Rounding = 0.1, Unit = "s", Callback = function(v) SETTINGS.OIL_HOLD_DURATION = v end})
+
+local CombatTab = Window:AddTab({Name = "Combat"})
+local ShieldContainer = CombatTab:AddContainer({Name = "Shield Monitor", Side = "Left", AutoSize = true})
+
+local healthLabel = ShieldContainer:AddInput({Name = "Health", Value = "--", Placeholder = "Waiting...", ClearOnEnter = false})
+local statusLabel = ShieldContainer:AddInput({Name = "Status", Value = "--", Placeholder = "Waiting...", ClearOnEnter = false})
+local tycoonLabel = ShieldContainer:AddInput({Name = "Tycoon", Value = "--", Placeholder = "Not found", ClearOnEnter = false})
+ShieldContainer:AddSeparator()
+ShieldContainer:AddToggle({Name = "Monitor Shield", Value = false, Callback = function(v) SETTINGS.MONITOR_SHIELD = v end})
+
+local LoadoutContainer = CombatTab:AddContainer({Name = "Loadout", Side = "Right", AutoSize = true})
+local loadoutDrop = LoadoutContainer:AddDropdown({
+    Name = "Select Loadout",
+    Values = {1, 2, 3, 4},
+    Default = 1,
+    Multi = false,
+    Callback = function(v) STATE.selectedLoadout = v end
+})
+LoadoutContainer:AddButton({
+    Name = "Equip Loadout",
+    Callback = function() task.spawn(function() EquipLoadout(STATE.selectedLoadout) end) end
+})
+
+local TeleTab = Window:AddTab({Name = "Teleport"})
+local TeleContainer = TeleTab:AddContainer({Name = "Locations", Side = "Left", AutoSize = true})
+
+local locationOptions = {"Base", "Capture Point"}
+for name in pairs(LOCATIONS) do
+    if name ~= "Base" and name ~= "Capture Point" then
+        table.insert(locationOptions, name)
+    end
+end
+
+local locationDrop = TeleContainer:AddDropdown({
+    Name = "Location",
+    Values = locationOptions,
+    Default = 1,
+    Multi = false,
+    Callback = function(v) STATE.selectedLocation = v end
+})
+TeleContainer:AddButton({
+    Name = "Teleport",
+    Callback = function() TeleportToLocation(STATE.selectedLocation) end
+})
+
+local SettingsTab = Window:AddTab({Name = "Settings"})
+local MenuContainer = SettingsTab:AddContainer({Name = "Menu", Side = "Left", AutoSize = true})
+MenuContainer:AddMenuBind({})
+MenuContainer:AddSeparator()
+MenuContainer:AddWatermark({Watermark = "War Tycoon", ShowFPS = true})
+MenuContainer:AddKeybindList({})
+MenuContainer:AddButton({Name = "Unload", Unsafe = true, Callback = function() Library:Unload() end})
+
+STATE.currentMouseX = workspace.CurrentCamera.ViewportSize.X / 2
+STATE.currentMouseY = workspace.CurrentCamera.ViewportSize.Y / 2
+
+local function OilMonitorLoop()
+    while true do
+        if not STATE.myTycoon or not STATE.myTycoon.Parent or STATE.shouldRestart then
+            task.wait(SETTINGS.OIL_CHECK_INTERVAL)
+            continue
+        end
+        if SETTINGS.AUTO_OIL and not STATE.oilActivated and not STATE.isBuying and not STATE.isCollecting and not STATE.isRebirthing then
+            local playerMoneyStr = GetPlayerMoney()
+            if playerMoneyStr then
+                local playerMoney = ParseMoney(playerMoneyStr)
+                if playerMoney == 0 then
+                    local moneyBefore = playerMoney
+                    task.wait(1.0)
+                    local playerMoneyStr2 = GetPlayerMoney()
+                    if playerMoneyStr2 then
+                        local moneyAfter = ParseMoney(playerMoneyStr2)
+                        if moneyAfter == 0 then
+                            ActivateOilGenerator(1)
+                        end
+                    end
+                end
+            end
+        end
+        task.wait(SETTINGS.OIL_CHECK_INTERVAL)
+    end
+end
+
+local function MoneyMonitorLoop()
+    while true do
+        if not STATE.myTycoon or not STATE.myTycoon.Parent or STATE.shouldRestart then
+            task.wait(SETTINGS.COLLECT_INTERVAL)
+            continue
+        end
+        if SETTINGS.AUTO_COLLECT and not STATE.isBuying and not STATE.isCollecting and not STATE.needsCollection then
+            local playerMoneyStr = GetPlayerMoney()
+            local collectorStr = GetCollectorMoney(STATE.myTycoon)
+            if playerMoneyStr and collectorStr then
+                local playerMoney = ParseMoney(playerMoneyStr)
+                local collectorMoney = ParseMoney(collectorStr)
+                local nextButton = GetNextUnaffordableButton(STATE.myTycoon, playerMoney)
+                if nextButton then
+                    local neededMoney = nextButton.price - playerMoney
+                    if collectorMoney >= neededMoney then
+                        STATE.needsCollection = true
+                    end
+                elseif collectorMoney >= 1000 then
+                    STATE.needsCollection = true
+                end
+            end
+        end
+        task.wait(SETTINGS.COLLECT_INTERVAL)
+    end
+end
+
+local function AutoBuyLoop()
+    local noButtonsCount = 0
+    while true do
+        if not STATE.myTycoon or not STATE.myTycoon.Parent or STATE.shouldRestart then
+            task.wait(2)
+            continue
+        end
+        if STATE.needsCollection then
+            if not STATE.isCollecting then CollectMoney() end
+            task.wait(2)
+            STATE.needsCollection = false
+        end
+        if SETTINGS.AUTO_BUY then
+            local playerMoneyStr = GetPlayerMoney()
+            if playerMoneyStr then
+                local playerMoney = ParseMoney(playerMoneyStr)
+                local allPriorityButtons = GetAllPriorityButtons(STATE.myTycoon)
+                local remainingPriority = #allPriorityButtons
+                if remainingPriority > 0 and not STATE.allPriorityBought then
+                    local affordablePriority = GetAffordableButtons(STATE.myTycoon, playerMoney, true)
+                    if #affordablePriority > 0 then
+                        noButtonsCount = 0
+                        local button = affordablePriority[1]
+                        BuyButton(button)
+                        task.wait(SETTINGS.BUY_DELAY)
+                    else
+                        noButtonsCount = noButtonsCount + 1
+                        STATE.needsCollection = true
+                        task.wait(0.5)
+                    end
+                else
+                    if not STATE.allPriorityBought then
+                        STATE.allPriorityBought = true
+                    end
+                    local affordableRegular = GetAffordableButtons(STATE.myTycoon, playerMoney, false)
+                    if #affordableRegular > 0 then
+                        noButtonsCount = 0
+                        local button = affordableRegular[1]
+                        BuyButton(button)
+                        task.wait(SETTINGS.BUY_DELAY)
+                    else
+                        noButtonsCount = noButtonsCount + 1
+                        if SETTINGS.AUTO_REBIRTH and noButtonsCount >= 5 then
+                            local percentage = GetTycoonCompletionPercentage()
+                            if percentage and percentage >= 99.9 then
+                                PerformRebirth()
+                            end
+                            noButtonsCount = 0
+                        end
+                        STATE.needsCollection = true
+                        task.wait(0.5)
+                    end
+                end
+            else
+                task.wait(0.5)
+            end
+        else
+            task.wait(1)
+        end
+    end
+end
+
+local function StartShieldMonitoring()
+    if STATE.isMonitoring then return end
+
+    local myTycoon = FindMyTycoon()
+    if not myTycoon then
+        notify("Tycoon not found", "error")
+        tycoonLabel:SetValue("Not found")
+        SETTINGS.MONITOR_SHIELD = false
+        return
+    end
+
+    tycoonLabel:SetValue(myTycoon.Name)
+    notify("Monitoring " .. myTycoon.Name)
+
+    local healthObj, statusObj = GetShieldLabels(myTycoon)
+    if not healthObj then
+        notify("Shield not found", "error")
+        healthLabel:SetValue("Shield not found")
+        statusLabel:SetValue("Not found")
+        SETTINGS.MONITOR_SHIELD = false
+        return
+    end
+
+    local testHealth = ReadTextLabel(healthObj)
+    if testHealth then
+        local initial = ParseHealthPercent(testHealth)
+        if initial then STATE.lastHealthPercentage = initial end
+    end
+
+    STATE.isMonitoring = true
+
+    task.spawn(function()
+        while STATE.isMonitoring and SETTINGS.MONITOR_SHIELD do
+            local currentTycoon = FindMyTycoon()
+            if not currentTycoon then
+                tycoonLabel:SetValue("Lost connection")
+                task.wait(5)
+                continue
+            else
+                tycoonLabel:SetValue(currentTycoon.Name)
+            end
+
+            CheckShieldStatus(currentTycoon, healthLabel, statusLabel, healthObj, statusObj)
+            task.wait(1)
+        end
+
+        STATE.isMonitoring = false
+        healthLabel:SetValue("Monitoring stopped")
+        statusLabel:SetValue("--")
+    end)
+end
+
+local function TycoonMonitorLoop()
+    while true do
+        if STATE.shouldRestart or not STATE.myTycoon or not STATE.myTycoon.Parent then
+            STATE.shouldRestart = false
+            task.wait(SETTINGS.AFTER_REBIRTH)
+            local newTycoon = FindMyTycoon()
+            if newTycoon then
+                STATE.myTycoon = newTycoon
+                STATE.allPriorityBought = false
+            end
+        end
+        task.wait(2)
+    end
+end
+
+task.wait(2)
+STATE.myTycoon = FindMyTycoon()
+if STATE.myTycoon then
+    notify("War Tycoon loaded")
+else
+    notify("Tycoon not found - waiting...")
+end
+
+task.spawn(TycoonMonitorLoop)
+task.spawn(MoneyMonitorLoop)
+task.spawn(OilMonitorLoop)
+task.spawn(AutoBuyLoop)
+task.spawn(function()
+    while true do
+        if SETTINGS.MONITOR_SHIELD and not STATE.isMonitoring then
+            StartShieldMonitoring()
+        elseif not SETTINGS.MONITOR_SHIELD and STATE.isMonitoring then
+            STATE.isMonitoring = false
+        end
+        task.wait(0.5)
+    end
+end)
